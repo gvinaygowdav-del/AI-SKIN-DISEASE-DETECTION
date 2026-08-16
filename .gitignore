@@ -1,0 +1,16 @@
+.env
+backend/venv/
+__pycache__/
+*.pycml/venv/
+ml/venv/
+ml/data/raw/
+ml/venv/
+ml/models/*.pth
+backend/venv/
+backend/uploads/
+ml/data/raw/
+ml/venv/
+ml/models/*.pth
+backend/venv/
+backend/uploads/
+backend/.env

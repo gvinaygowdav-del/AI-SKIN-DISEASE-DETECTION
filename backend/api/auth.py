@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr
 from pwdlib import PasswordHash
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
@@ -44,10 +45,11 @@ security = HTTPBearer()
 JWT_SECRET = os.getenv("JWT_SECRET")
 
 if not JWT_SECRET:
-    raise RuntimeError("JWT_SECRET is not configured")
+    raise RuntimeError(
+        "JWT_SECRET is not configured. Set JWT_SECRET in your backend environment."
+    )
 
 JWT_ALGORITHM = "HS256"
-
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
 
@@ -71,7 +73,6 @@ class TokenResponse(BaseModel):
 
 def get_db():
     db = SessionLocal()
-
     try:
         yield db
     finally:
@@ -82,8 +83,7 @@ def get_db():
 # CREATE JWT TOKEN
 # ==================================================
 
-def create_access_token(user_id: int):
-
+def create_access_token(user_id: int) -> str:
     expires = datetime.now(timezone.utc) + timedelta(
         minutes=ACCESS_TOKEN_EXPIRE_MINUTES
     )
@@ -93,13 +93,11 @@ def create_access_token(user_id: int):
         "exp": expires
     }
 
-    token = jwt.encode(
+    return jwt.encode(
         payload,
         JWT_SECRET,
         algorithm=JWT_ALGORITHM
     )
-
-    return token
 
 
 # ==================================================
@@ -110,14 +108,9 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
-
-    # Extract token from:
-    # Authorization: Bearer <token>
-
     token = credentials.credentials
 
     try:
-
         payload = jwt.decode(
             token,
             JWT_SECRET,
@@ -125,34 +118,33 @@ def get_current_user(
         )
 
         user_id = payload.get("sub")
-
         if user_id is None:
             raise HTTPException(
                 status_code=401,
                 detail="Invalid authentication token"
             )
 
-    except jwt.ExpiredSignatureError:
+        try:
+            user_id = int(user_id)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authentication token"
+            ) from exc
 
+    except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=401,
             detail="Authentication token has expired"
-        )
+        ) from exc
 
-    except jwt.InvalidTokenError:
-
+    except jwt.InvalidTokenError as exc:
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token"
-        )
+        ) from exc
 
-    # Find user in PostgreSQL
-
-    user = (
-        db.query(User)
-        .filter(User.id == int(user_id))
-        .first()
-    )
+    user = db.query(User).filter(User.id == user_id).first()
 
     if user is None:
         raise HTTPException(
@@ -176,43 +168,52 @@ def register_user(
     user_data: UserCreate,
     db: Session = Depends(get_db)
 ):
-
-    # Check whether email already exists
-
-    existing_user = (
-        db.query(User)
-        .filter(User.email == user_data.email)
-        .first()
-    )
-
-    if existing_user:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Email already registered"
+    try:
+        existing_user = (
+            db.query(User)
+            .filter(User.email == user_data.email)
+            .first()
         )
 
-    # Hash password before storing it
+        if existing_user:
+            raise HTTPException(
+                status_code=400,
+                detail="Email already registered"
+            )
 
-    hashed_password = password_hash.hash(
-        user_data.password
-    )
+        hashed_password = password_hash.hash(user_data.password)
 
-    # Create user
+        new_user = User(
+            name=user_data.name,
+            email=user_data.email,
+            password_hash=hashed_password
+        )
 
-    new_user = User(
-        name=user_data.name,
-        email=user_data.email,
-        password_hash=hashed_password
-    )
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
 
-    # Save user
+        return new_user
 
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
+    except HTTPException:
+        raise
 
-    return new_user
+    except SQLAlchemyError as exc:
+        db.rollback()
+        # Detailed exception is printed only to the server terminal.
+        print("Registration database error:", repr(exc))
+        raise HTTPException(
+            status_code=500,
+            detail="Registration database error. Check the backend terminal."
+        ) from exc
+
+    except Exception as exc:
+        db.rollback()
+        print("Registration error:", repr(exc))
+        raise HTTPException(
+            status_code=500,
+            detail="Registration failed. Check the backend terminal."
+        ) from exc
 
 
 # ==================================================
@@ -228,42 +229,38 @@ def login_user(
     login_data: LoginRequest,
     db: Session = Depends(get_db)
 ):
-
-    # Find user by email
-
     user = (
         db.query(User)
         .filter(User.email == login_data.email)
         .first()
     )
 
-    if not user:
-
+    if user is None:
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password"
         )
 
-    # Verify password
-
-    password_valid = password_hash.verify(
-        login_data.password,
-        user.password_hash
-    )
+    try:
+        password_valid = password_hash.verify(
+            login_data.password,
+            user.password_hash
+        )
+    except Exception as exc:
+        print("Password verification error:", repr(exc))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not verify password. Check the backend terminal."
+        ) from exc
 
     if not password_valid:
-
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password"
         )
 
-    # Create JWT
-
-    token = create_access_token(user.id)
-
     return {
-        "access_token": token,
+        "access_token": create_access_token(user.id),
         "token_type": "bearer"
     }
 
@@ -280,5 +277,4 @@ def login_user(
 def get_me(
     current_user: User = Depends(get_current_user)
 ):
-
     return current_user
